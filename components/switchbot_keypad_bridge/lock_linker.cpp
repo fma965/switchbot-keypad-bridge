@@ -192,6 +192,15 @@ void LockLinker::execute_(Request &req) {
     return;
   }
   if (!provision_responses_plausible(slot, provision_responses)) {
+    ESP_LOGW(TAG, "Unexpected provisioning responses (slot=0x%02X, nonce=0x%02X, %u responses)",
+             slot, slot_nonce(slot), static_cast<unsigned>(provision_responses.size()));
+    for (size_t i = 0; i < provision_responses.size(); ++i) {
+      ESP_LOGW(TAG, "  response[%u] = %s", static_cast<unsigned>(i),
+               provision_responses[i].empty()
+                   ? "(empty)"
+                   : format_hex_pretty(provision_responses[i].data(),
+                                       provision_responses[i].size()).c_str());
+    }
     this->set_failed_("The lock returned an unexpected shared-key provisioning response.");
     return;
   }
