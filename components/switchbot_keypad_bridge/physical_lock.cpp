@@ -10,6 +10,7 @@
 #if __has_include("esphome/core/alloc_helpers.h") // Check if alloc_helpers.h is available
 #include "esphome/core/alloc_helpers.h"
 #endif
+#include "esphome/core/hal.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
 #include "aes_ctr.h"
@@ -500,7 +501,9 @@ bool PhysicalLockClient::connect_(const Config &config, NimBLEClient *&client,
 
     if (progress) progress(Phase::CONNECT);
     SwitchbotGattConnection conn;
-    if (!connect_switchbot_service(target, 5000, "physical lock", conn, error_out)) {
+    const uint32_t connect_start_ms = millis();
+    if (!connect_switchbot_service(target, 5000, "physical lock", conn, error_out,
+                                   config.fast_connection)) {
       if (attempt == 0) {
         this->cached_mac_.clear();  // direct connect failed — scan for real
         continue;
@@ -508,6 +511,8 @@ bool PhysicalLockClient::connect_(const Config &config, NimBLEClient *&client,
       return false;
     }
 
+    ESP_LOGD(TAG, "Lock connected and GATT discovered in %u ms (attempt %d)",
+             (unsigned) (millis() - connect_start_ms), attempt + 1);
     if (progress) progress(Phase::DISCOVER);
     client = conn.client;
     rx = conn.rx;

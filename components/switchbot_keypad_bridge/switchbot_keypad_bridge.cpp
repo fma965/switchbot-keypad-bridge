@@ -689,6 +689,7 @@ bool SwitchbotKeypadBridge::relay_to_lock_async_(const FrameHeader &header,
       {this->session_.plaintext(),
        this->session_.plaintext() + this->session_.plaintext_size()},
       command};
+  ctx->cfg.fast_connection = true;
 
   BaseType_t rc = xTaskCreatePinnedToCore(
       [](void *raw) {
