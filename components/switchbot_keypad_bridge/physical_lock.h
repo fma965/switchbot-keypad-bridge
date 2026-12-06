@@ -35,6 +35,10 @@ class PhysicalLockClient {
     PhysicalLockModel model{PhysicalLockModel::UNKNOWN};
     uint8_t key_id{0};
     std::array<uint8_t, 16> key{};
+    // Ask the lock for a short BLE connection interval (see ble_utils.h).
+    // Only the keypad-to-lock relay sets this; linking and provisioning keep
+    // NimBLE's defaults.
+    bool fast_connection{false};
   };
 
   // Coarse progress of one encrypted exchange, reported through the optional
