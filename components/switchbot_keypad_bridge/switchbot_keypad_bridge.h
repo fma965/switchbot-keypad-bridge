@@ -77,6 +77,8 @@ class SwitchbotKeypadBridge : public Component {
   }
   void set_battery_scan_interval(uint32_t ms) { this->battery_scan_interval_ms_ = ms; }
   void set_rearm_after(uint32_t ms) { this->keypad_state_.set_rearm_after(ms); }
+  void set_lock_prewarm(bool enabled) { this->lock_prewarm_ = enabled; }
+  void set_lock_prewarm_hold(uint32_t ms) { this->lock_prewarm_hold_ms_ = ms; }
 
   // Report LOCKED on the next keypad poll, without operating a physical lock
   // or publishing a Lock event. Safe to call from local ESPHome automations.
@@ -157,6 +159,10 @@ class SwitchbotKeypadBridge : public Component {
   // one-shot background task. The keypad is never answered from this path;
   // relay completion is logged only.
   bool relay_to_lock_async_(const FrameHeader &header, const DecodedCommand &command);
+  // Opt-in (lock_prewarm): open the lock connection and encrypted session as
+  // soon as the keypad starts a session, so the relay that follows only has
+  // to send the command. See PhysicalLockClient::prewarm().
+  void maybe_prewarm_lock_();
   PhysicalLockClient::Config physical_lock_config_(uint8_t slot_id) const;
 
   // ----- Transport helpers ---------------------------------------------------
@@ -270,6 +276,11 @@ class SwitchbotKeypadBridge : public Component {
   // True while the relay task owns physical_lock_client_ and the central
   // role; battery scans defer to it.
   std::atomic<bool> lock_relay_busy_{false};
+  bool lock_prewarm_{false};
+  uint32_t lock_prewarm_hold_ms_{12000};
+  // True while the pre-warm task is connecting to, or holding, the lock.
+  std::atomic<bool> lock_prewarm_busy_{false};
+  uint32_t lock_prewarm_last_ms_{0};  // millis() when the last pre-warm started
   // Relay outcome, written by the relay task and consumed by loop() for
   // logging only. Fields are stable while the flag is false→true (single
   // relay in flight, release/acquire pairing).

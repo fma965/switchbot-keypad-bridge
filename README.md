@@ -348,6 +348,8 @@ switchbot_keypad_bridge:
 | `lock_battery_level` | sensor | no | Battery percentage of the linked physical lock, read from its BLE advertisement (Diagnostic category). |
 | `battery_scan_interval` | time | no | How often the bridge refreshes keypad and lock battery sensors with the shared advertisement scan. Default `15min`. |
 | `rearm_after` | time | no | Delay before rearming Keypad Vision's passive face/palm unlock after the latest accepted unlock. Default `20s`; `0s` disables the timer. Does not track actual door/lock state. |
+| `lock_prewarm` | bool | no | Experimental, default `false`. Open the connection and encrypted session to the linked lock as soon as the keypad starts a session, so the relay that follows skips connect, discovery and session setup. Costs one extra short BLE connection to the lock per keypad session. |
+| `lock_prewarm_hold` | time | no | How long a pre-warmed lock session is kept waiting for a command before it is dropped (2s-60s). Default `12s`. |
 | `reset_button` | button | no | Button that forgets the linked keypad and lock, rotates the session key and re-opens the setup wizard (no reboot). |
 | `on_lock` | automation | no | Triggered on every `lock` command. |
 | `on_unlock` | automation | no | Triggered on every `unlock` command — parameters `(std::string method, int index)`. |
