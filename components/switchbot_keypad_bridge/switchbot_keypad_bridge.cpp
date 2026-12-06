@@ -542,6 +542,7 @@ void SwitchbotKeypadBridge::on_rx_frame_(const std::string &frame) {
   switch (this->session_.process_frame(frame)) {
     case LockSession::Action::SEND_IV:
       this->notify_(this->session_.iv_response(), this->session_.iv_response_size());
+      this->maybe_prewarm_lock_();
       return;
     case LockSession::Action::COMMAND:
       this->handle_command_(this->session_.header(), this->session_.command());
@@ -735,6 +736,53 @@ bool SwitchbotKeypadBridge::relay_to_lock_async_(const FrameHeader &header,
     return false;
   }
   return true;
+}
+
+void SwitchbotKeypadBridge::maybe_prewarm_lock_() {
+  if (!this->lock_prewarm_ || !this->lock_linked_ || this->linked_lock_info_.valid == 0) {
+    return;
+  }
+  // Never compete with the setup wizard or a relay that is already running,
+  // and do not pre-warm again right after the last one (a keypad that opens
+  // several sessions in a row must not keep the lock's radio busy).
+  constexpr uint32_t MIN_GAP_MS = 5000;
+  const uint32_t now = millis();
+  if (this->pairing_ui_.is_running() || this->lock_relay_busy_.load() ||
+      (this->lock_prewarm_last_ms_ != 0 && now - this->lock_prewarm_last_ms_ < MIN_GAP_MS)) {
+    return;
+  }
+  if (this->lock_prewarm_busy_.exchange(true)) {
+    return;
+  }
+  this->lock_prewarm_last_ms_ = now;
+  this->stop_battery_scan_();
+
+  struct PrewarmCtx {
+    SwitchbotKeypadBridge *self;
+    PhysicalLockClient::Config cfg;
+    uint32_t hold_ms;
+  };
+  auto *ctx = new PrewarmCtx{this, this->physical_lock_config_(this->linked_lock_info_.slot_id),
+                             this->lock_prewarm_hold_ms_};
+  ctx->cfg.fast_connection = true;
+
+  BaseType_t rc = xTaskCreatePinnedToCore(
+      [](void *raw) {
+        auto *c = static_cast<PrewarmCtx *>(raw);
+        std::string error;
+        if (!c->self->physical_lock_client_.prewarm(c->cfg, c->hold_ms, error)) {
+          ESP_LOGD(TAG, "Lock pre-warm failed: %s", error.c_str());
+        }
+        c->self->lock_prewarm_busy_.store(false);
+        delete c;
+        vTaskDelete(nullptr);
+      },
+      "lock-prewarm", 8192, ctx, tskIDLE_PRIORITY + 2, nullptr, 0);
+  if (rc != pdPASS) {
+    delete ctx;
+    this->lock_prewarm_busy_.store(false);
+    ESP_LOGW(TAG, "Could not start the lock pre-warm task");
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1049,6 +1097,7 @@ void SwitchbotKeypadBridge::stop_battery_scan_() {
 bool SwitchbotKeypadBridge::background_ble_busy_() const {
   return this->pairing_ui_.is_running() ||
          this->lock_relay_busy_.load(std::memory_order_relaxed) ||
+         this->lock_prewarm_busy_.load(std::memory_order_relaxed) ||
          (this->server_ != nullptr && this->server_->getConnectedCount() > 0);
 }
 

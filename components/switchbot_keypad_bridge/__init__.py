@@ -55,6 +55,8 @@ CONF_KEYPAD_BATTERY_LEVEL = "keypad_battery_level"
 CONF_LOCK_BATTERY_LEVEL = "lock_battery_level"
 CONF_BATTERY_SCAN_INTERVAL = "battery_scan_interval"
 CONF_REARM_AFTER = "rearm_after"
+CONF_LOCK_PREWARM = "lock_prewarm"
+CONF_LOCK_PREWARM_HOLD = "lock_prewarm_hold"
 CONF_RESET_BUTTON = "reset_button"
 CONF_ON_LOCK = "on_lock"
 CONF_ON_UNLOCK = "on_unlock"
@@ -140,6 +142,11 @@ CONFIG_SCHEMA = cv.Schema(
             cv.positive_time_period_milliseconds,
             cv.Range(max=TimePeriod(milliseconds=0x7FFFFFFF)),
         ),
+        cv.Optional(CONF_LOCK_PREWARM, default=False): cv.boolean,
+        cv.Optional(CONF_LOCK_PREWARM_HOLD, default="12s"): cv.All(
+            cv.positive_time_period_milliseconds,
+            cv.Range(min=TimePeriod(seconds=2), max=TimePeriod(seconds=60)),
+        ),
         cv.Optional(CONF_PAIRING_UI): _deprecated_pairing_ui,
         cv.Optional(CONF_RESET_BUTTON): button.button_schema(
             ResetButton,
@@ -222,6 +229,10 @@ async def to_code(config):
     var = cg.new_Pvariable(config[CONF_ID])
     await cg.register_component(var, config)
     cg.add(var.set_rearm_after(config[CONF_REARM_AFTER].total_milliseconds))
+    cg.add(var.set_lock_prewarm(config[CONF_LOCK_PREWARM]))
+    cg.add(
+        var.set_lock_prewarm_hold(config[CONF_LOCK_PREWARM_HOLD].total_milliseconds)
+    )
 
     if keypad_conf := config.get(CONF_KEYPAD_ACTION):
         keypad = await event.new_event(
