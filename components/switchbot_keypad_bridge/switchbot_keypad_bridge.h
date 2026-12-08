@@ -83,6 +83,12 @@ class SwitchbotKeypadBridge : public Component {
   // Report LOCKED on the next keypad poll, without operating a physical lock
   // or publishing a Lock event. Safe to call from local ESPHome automations.
   void rearm();
+  // Release the keypad for a while so Home Assistant can talk to it directly
+  // (read settings, enroll, delete): drop its connection and stop advertising,
+  // so it does not reconnect. Advertising resumes by itself after `seconds`
+  // (capped at 600); 0 resumes right away.
+  void pause_keypad(uint32_t seconds);
+  bool keypad_paused() const { return this->keypad_paused_; }
 
   bool is_pairing_active() const { return this->pairing_ui_.is_running(); }
 
@@ -281,6 +287,9 @@ class SwitchbotKeypadBridge : public Component {
   // True while the pre-warm task is connecting to, or holding, the lock.
   std::atomic<bool> lock_prewarm_busy_{false};
   uint32_t lock_prewarm_last_ms_{0};  // millis() when the last pre-warm started
+  bool keypad_paused_{false};
+  uint32_t keypad_pause_until_{0};
+  void drop_keypad_connections_();
   // Relay outcome, written by the relay task and consumed by loop() for
   // logging only. Fields are stable while the flag is false→true (single
   // relay in flight, release/acquire pairing).

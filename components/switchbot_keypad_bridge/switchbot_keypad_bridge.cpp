@@ -235,6 +235,10 @@ void SwitchbotKeypadBridge::setup() {
 }
 
 void SwitchbotKeypadBridge::loop() {
+  if (this->keypad_paused_ && (int32_t) (millis() - this->keypad_pause_until_) >= 0) {
+    this->pause_keypad(0);
+  }
+
   // Observe finished wizard jobs from the main loop — this queues the pending
   // applies below even when the browser stopped polling mid-job.
   if (this->pairing_ui_.is_running()) {
@@ -266,10 +270,18 @@ void SwitchbotKeypadBridge::loop() {
     if (ev.type == QueuedEvent::CONNECT) {
       ESP_LOGI(TAG, "Keypad connected");
       this->session_.reset_transport();
+      if (this->keypad_paused_) {
+        ESP_LOGI(TAG, "Keypad paused for Home Assistant - dropping the connection");
+        this->drop_keypad_connections_();
+      }
     } else if (ev.type == QueuedEvent::DISCONNECT) {
-      ESP_LOGI(TAG, "Keypad disconnected, restarting advertising");
       this->session_.reset_transport();
-      NimBLEDevice::startAdvertising();
+      if (this->keypad_paused_) {
+        ESP_LOGI(TAG, "Keypad disconnected (paused, not advertising)");
+      } else {
+        ESP_LOGI(TAG, "Keypad disconnected, restarting advertising");
+        NimBLEDevice::startAdvertising();
+      }
     } else if (ev.type == QueuedEvent::RX) {
       this->on_rx_frame_(ev.frame);
     }
@@ -427,6 +439,31 @@ void ResetButton::press_action() {
 void SwitchbotKeypadBridge::rearm() {
   this->keypad_state_.rearm();
   ESP_LOGI(TAG, "Reporting locked state on the next keypad poll (rearm)");
+}
+
+void SwitchbotKeypadBridge::drop_keypad_connections_() {
+  if (this->server_ == nullptr) return;
+  for (uint16_t handle : this->server_->getPeerDevices()) {
+    this->server_->disconnect(handle);
+  }
+}
+
+void SwitchbotKeypadBridge::pause_keypad(uint32_t seconds) {
+  if (seconds == 0) {
+    if (!this->keypad_paused_) return;
+    this->keypad_paused_ = false;
+    NimBLEDevice::startAdvertising();
+    ESP_LOGI(TAG, "Keypad pause ended - advertising again");
+    return;
+  }
+  if (seconds > 600) seconds = 600;
+  this->keypad_pause_until_ = millis() + seconds * 1000;
+  if (!this->keypad_paused_) {
+    this->keypad_paused_ = true;
+    NimBLEDevice::stopAdvertising();
+    this->drop_keypad_connections_();
+  }
+  ESP_LOGI(TAG, "Keypad paused for %u s - Home Assistant can connect to it directly", (unsigned) seconds);
 }
 
 void SwitchbotKeypadBridge::update_rearm_timer_() {

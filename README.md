@@ -320,6 +320,25 @@ including documentation and an external-lock automation example, followed by
 [#30 by dr-apple](https://github.com/pierluigizagaria/switchbot-keypad-bridge/pull/30).
 Both contributions informed this shared action and configurable timer.
 
+## ⏸️ Pausing the keypad link
+
+While the bridge holds the keypad connection, Home Assistant cannot connect to
+the keypad itself (to read settings, enroll or delete credentials).
+`pause_keypad(seconds)` drops the keypad connection and stops advertising, so
+the keypad does not reconnect; advertising resumes by itself after `seconds`
+(max 600), or right away with `0`. Unlocking with the keypad does not work
+while paused.
+
+```yaml
+api:
+  actions:
+    - action: keypad_pause
+      variables:
+        seconds: int
+      then:
+        - lambda: 'id(keypad_bridge).pause_keypad(seconds < 0 ? 0 : (uint32_t) seconds);'
+```
+
 ## 🔋 Battery sensors
 
 The keypad and linked physical lock broadcast their battery levels in BLE
