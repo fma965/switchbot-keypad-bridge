@@ -102,7 +102,8 @@ class SwitchbotKeypadBridge : public Component {
   // Release the keypad for a while so Home Assistant can talk to it directly
   // (read settings, enroll, delete): drop its connection and stop advertising,
   // so it does not reconnect. Advertising resumes by itself after `seconds`
-  // (capped at 600); 0 resumes right away.
+  // (capped at 600); 0 resumes right away, but never earlier than
+  // KEYPAD_PAUSE_MIN_QUIET_MS after the keypad was dropped.
   void pause_keypad(uint32_t seconds);
   bool keypad_paused() const { return this->keypad_paused_; }
   // Fallback policy used while Home Assistant cannot answer (not connected, or
@@ -334,6 +335,18 @@ class SwitchbotKeypadBridge : public Component {
   bool keypad_paused_{false};
   uint32_t keypad_pause_until_{0};
   void drop_keypad_connections_();
+  // Advertising watchdog (issue #7): keep advertising while no keypad is
+  // connected, and leave the keypad a few seconds to settle after a pause drop.
+  static constexpr uint32_t KEYPAD_PAUSE_MIN_QUIET_MS = 5000;
+  static constexpr uint32_t KEYPAD_RECONNECT_REFRESH_MS = 45000;
+  static constexpr uint8_t KEYPAD_RECONNECT_MAX_REFRESHES = 3;
+  uint32_t keypad_dropped_at_{0};
+  uint32_t awaiting_keypad_since_{0};  // set when a pause ends, cleared on connect
+  uint32_t advertising_check_at_{0};
+  uint32_t advertising_retries_{0};
+  uint8_t advertising_refreshes_{0};
+  bool start_advertising_(const char *why);
+  void advertising_watchdog_();
 
   // Home Assistant approval gate (off unless `approval:` is configured).
   struct PendingApproval {

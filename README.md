@@ -401,8 +401,11 @@ While the bridge holds the keypad connection, Home Assistant cannot connect to
 the keypad itself (to read settings, enroll or delete credentials).
 `pause_keypad(seconds)` drops the keypad connection and stops advertising, so
 the keypad does not reconnect; advertising resumes by itself after `seconds`
-(max 600), or right away with `0`. Unlocking with the keypad does not work
-while paused.
+(max 600), or right away with `0` (but never earlier than 5 s after the
+keypad was dropped, so it can settle). Unlocking with the keypad does not work
+while paused. If advertising cannot restart at once because the radio is busy
+(e.g. connecting to the lock), the bridge keeps retrying, and if the keypad has
+not reconnected 45 s after a pause, advertising is restarted (up to 3 times).
 
 ```yaml
 api:
