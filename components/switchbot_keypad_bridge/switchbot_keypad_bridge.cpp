@@ -235,9 +235,11 @@ void SwitchbotKeypadBridge::setup() {
 }
 
 void SwitchbotKeypadBridge::loop() {
-  if (this->keypad_paused_ && (int32_t) (millis() - this->keypad_pause_until_) >= 0) {
+  if (this->keypad_paused_ && (int32_t) (millis() - this->keypad_pause_until_) >= 0 &&
+      millis() - this->keypad_dropped_at_ >= KEYPAD_PAUSE_MIN_QUIET_MS) {
     this->pause_keypad(0);
   }
+  this->advertising_watchdog_();
 
   // Observe finished wizard jobs from the main loop — this queues the pending
   // applies below even when the browser stopped polling mid-job.
@@ -272,7 +274,12 @@ void SwitchbotKeypadBridge::loop() {
       this->session_.reset_transport();
       if (this->keypad_paused_) {
         ESP_LOGI(TAG, "Keypad paused for Home Assistant - dropping the connection");
+        this->keypad_dropped_at_ = millis();
         this->drop_keypad_connections_();
+      } else {
+        this->awaiting_keypad_since_ = 0;
+        this->advertising_retries_ = 0;
+        this->advertising_refreshes_ = 0;
       }
     } else if (ev.type == QueuedEvent::DISCONNECT) {
       this->session_.reset_transport();
@@ -280,7 +287,7 @@ void SwitchbotKeypadBridge::loop() {
         ESP_LOGI(TAG, "Keypad disconnected (paused, not advertising)");
       } else {
         ESP_LOGI(TAG, "Keypad disconnected, restarting advertising");
-        NimBLEDevice::startAdvertising();
+        this->start_advertising_("after disconnect");
       }
     } else if (ev.type == QueuedEvent::RX) {
       this->on_rx_frame_(ev.frame);
@@ -441,6 +448,52 @@ void SwitchbotKeypadBridge::rearm() {
   ESP_LOGI(TAG, "Reporting locked state on the next keypad poll (rearm)");
 }
 
+// (Re)start advertising for the keypad. Can fail while the radio is busy with a
+// central operation (connecting to the lock, a battery scan) - then the
+// watchdog in loop() retries instead of leaving the bridge silent.
+bool SwitchbotKeypadBridge::start_advertising_(const char *why) {
+  if (NimBLEDevice::getAdvertising()->isAdvertising()) return true;
+  if (NimBLEDevice::startAdvertising()) {
+    if (this->advertising_retries_ > 0)
+      ESP_LOGI(TAG, "Advertising running again (%s, after %u retries)", why, (unsigned) this->advertising_retries_);
+    this->advertising_retries_ = 0;
+    return true;
+  }
+  if (this->advertising_retries_++ == 0)
+    ESP_LOGW(TAG, "Could not start advertising (%s) - radio busy, retrying", why);
+  return false;
+}
+
+// While no keypad is connected and the bridge is not paused, advertising must
+// be running, otherwise the keypad can never connect again (issue #7: after a
+// short pause the restart failed once and the bridge stayed silent until a
+// reboot). After a pause, also restart advertising if the keypad has not come
+// back within KEYPAD_RECONNECT_REFRESH_MS.
+void SwitchbotKeypadBridge::advertising_watchdog_() {
+  const uint32_t now = millis();
+  if (now - this->advertising_check_at_ < 2000) return;
+  this->advertising_check_at_ = now;
+  if (this->server_ == nullptr || this->keypad_paused_ || this->pairing_ui_.is_running() ||
+      this->server_->getConnectedCount() > 0)
+    return;
+  if (!NimBLEDevice::getAdvertising()->isAdvertising()) {
+    this->start_advertising_("watchdog");
+    return;
+  }
+  if (this->awaiting_keypad_since_ != 0 && now - this->awaiting_keypad_since_ >= KEYPAD_RECONNECT_REFRESH_MS) {
+    if (this->advertising_refreshes_ >= KEYPAD_RECONNECT_MAX_REFRESHES) {
+      this->awaiting_keypad_since_ = 0;   // give up refreshing; advertising keeps running
+      return;
+    }
+    this->advertising_refreshes_++;
+    this->awaiting_keypad_since_ = now;
+    ESP_LOGI(TAG, "Keypad has not reconnected since the pause - restarting advertising (%u/%u)",
+             (unsigned) this->advertising_refreshes_, (unsigned) KEYPAD_RECONNECT_MAX_REFRESHES);
+    NimBLEDevice::stopAdvertising();
+    this->start_advertising_("refresh");
+  }
+}
+
 void SwitchbotKeypadBridge::drop_keypad_connections_() {
   if (this->server_ == nullptr) return;
   for (uint16_t handle : this->server_->getPeerDevices()) {
@@ -451,15 +504,26 @@ void SwitchbotKeypadBridge::drop_keypad_connections_() {
 void SwitchbotKeypadBridge::pause_keypad(uint32_t seconds) {
   if (seconds == 0) {
     if (!this->keypad_paused_) return;
+    if (millis() - this->keypad_dropped_at_ < KEYPAD_PAUSE_MIN_QUIET_MS) {
+      // Resuming right after the drop: let the keypad settle first, loop() resumes.
+      this->keypad_pause_until_ = this->keypad_dropped_at_ + KEYPAD_PAUSE_MIN_QUIET_MS;
+      ESP_LOGD(TAG, "Keypad resume requested - waiting for the minimum quiet time");
+      return;
+    }
     this->keypad_paused_ = false;
-    NimBLEDevice::startAdvertising();
-    ESP_LOGI(TAG, "Keypad pause ended - advertising again");
+    this->awaiting_keypad_since_ = millis() | 1;
+    this->advertising_refreshes_ = 0;
+    if (this->start_advertising_("pause ended"))
+      ESP_LOGI(TAG, "Keypad pause ended - advertising again");
+    else
+      ESP_LOGI(TAG, "Keypad pause ended - advertising will start as soon as the radio is free");
     return;
   }
   if (seconds > 600) seconds = 600;
   this->keypad_pause_until_ = millis() + seconds * 1000;
   if (!this->keypad_paused_) {
     this->keypad_paused_ = true;
+    this->keypad_dropped_at_ = millis();
     NimBLEDevice::stopAdvertising();
     this->drop_keypad_connections_();
   }
