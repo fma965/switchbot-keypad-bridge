@@ -77,10 +77,19 @@ class SwitchbotKeypadBridge : public Component {
   }
   void set_battery_scan_interval(uint32_t ms) { this->battery_scan_interval_ms_ = ms; }
   void set_rearm_after(uint32_t ms) { this->keypad_state_.set_rearm_after(ms); }
+  void set_lock_prewarm(bool enabled) { this->lock_prewarm_ = enabled; }
+  void set_lock_prewarm_hold(uint32_t ms) { this->lock_prewarm_hold_ms_ = ms; }
 
   // Report LOCKED on the next keypad poll, without operating a physical lock
   // or publishing a Lock event. Safe to call from local ESPHome automations.
   void rearm();
+  // Release the keypad for a while so Home Assistant can talk to it directly
+  // (read settings, enroll, delete): drop its connection and stop advertising,
+  // so it does not reconnect. Advertising resumes by itself after `seconds`
+  // (capped at 600); 0 resumes right away, but never earlier than
+  // KEYPAD_PAUSE_MIN_QUIET_MS after the keypad was dropped.
+  void pause_keypad(uint32_t seconds);
+  bool keypad_paused() const { return this->keypad_paused_; }
 
   bool is_pairing_active() const { return this->pairing_ui_.is_running(); }
 
@@ -157,6 +166,10 @@ class SwitchbotKeypadBridge : public Component {
   // one-shot background task. The keypad is never answered from this path;
   // relay completion is logged only.
   bool relay_to_lock_async_(const FrameHeader &header, const DecodedCommand &command);
+  // Opt-in (lock_prewarm): open the lock connection and encrypted session as
+  // soon as the keypad starts a session, so the relay that follows only has
+  // to send the command. See PhysicalLockClient::prewarm().
+  void maybe_prewarm_lock_();
   PhysicalLockClient::Config physical_lock_config_(uint8_t slot_id) const;
 
   // ----- Transport helpers ---------------------------------------------------
@@ -270,6 +283,26 @@ class SwitchbotKeypadBridge : public Component {
   // True while the relay task owns physical_lock_client_ and the central
   // role; battery scans defer to it.
   std::atomic<bool> lock_relay_busy_{false};
+  bool lock_prewarm_{false};
+  uint32_t lock_prewarm_hold_ms_{12000};
+  // True while the pre-warm task is connecting to, or holding, the lock.
+  std::atomic<bool> lock_prewarm_busy_{false};
+  uint32_t lock_prewarm_last_ms_{0};  // millis() when the last pre-warm started
+  bool keypad_paused_{false};
+  uint32_t keypad_pause_until_{0};
+  void drop_keypad_connections_();
+  // Advertising watchdog (issue #7): keep advertising while no keypad is
+  // connected, and leave the keypad a few seconds to settle after a pause drop.
+  static constexpr uint32_t KEYPAD_PAUSE_MIN_QUIET_MS = 5000;
+  static constexpr uint32_t KEYPAD_RECONNECT_REFRESH_MS = 45000;
+  static constexpr uint8_t KEYPAD_RECONNECT_MAX_REFRESHES = 3;
+  uint32_t keypad_dropped_at_{0};
+  uint32_t awaiting_keypad_since_{0};  // set when a pause ends, cleared on connect
+  uint32_t advertising_check_at_{0};
+  uint32_t advertising_retries_{0};
+  uint8_t advertising_refreshes_{0};
+  bool start_advertising_(const char *why);
+  void advertising_watchdog_();
   // Relay outcome, written by the relay task and consumed by loop() for
   // logging only. Fields are stable while the flag is false→true (single
   // relay in flight, release/acquire pairing).

@@ -42,10 +42,16 @@ std::array<uint8_t, 6> addr_bytes(const NimBLEAddress &addr);
 // 0xFD3D service data rides in the scan response.
 void configure_switchbot_scan(NimBLEScan *scan);
 
+// `fast_connection` asks for a short connection interval (7.5-15 ms instead of
+// NimBLE's 30-50 ms default). Every GATT step of a relay (service/characteristic
+// discovery, subscribe, session request, command) costs at least one
+// connection interval, so this shortens the whole exchange. A peripheral that
+// does not like it just negotiates its own values, as before.
 bool connect_switchbot_service(const NimBLEAddress &target, uint32_t timeout_ms,
                                const char *device_label,
                                SwitchbotGattConnection &conn,
-                               std::string &error_out);
+                               std::string &error_out,
+                               bool fast_connection = false);
 
 }  // namespace switchbot_keypad_bridge
 }  // namespace esphome

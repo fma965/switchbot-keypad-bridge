@@ -45,7 +45,8 @@ void configure_switchbot_scan(NimBLEScan *scan) {
 bool connect_switchbot_service(const NimBLEAddress &target, uint32_t timeout_ms,
                                const char *device_label,
                                SwitchbotGattConnection &conn,
-                               std::string &error_out) {
+                               std::string &error_out,
+                               bool fast_connection) {
   conn = SwitchbotGattConnection{};
   conn.client = NimBLEDevice::createClient();
   if (conn.client == nullptr) {
@@ -56,6 +57,12 @@ bool connect_switchbot_service(const NimBLEAddress &target, uint32_t timeout_ms,
   }
 
   conn.client->setConnectTimeout(timeout_ms);
+  if (fast_connection) {
+    // Units: interval 1.25 ms, supervision timeout 10 ms. 6..12 = 7.5..15 ms,
+    // no slave latency, 4 s supervision timeout. Scan interval/window are
+    // NimBLE's defaults (16/16 = 10 ms) so the initial connect is unchanged.
+    conn.client->setConnectionParams(6, 12, 0, 400);
+  }
   if (!conn.client->connect(target)) {
     NimBLEDevice::deleteClient(conn.client);
     conn.client = nullptr;

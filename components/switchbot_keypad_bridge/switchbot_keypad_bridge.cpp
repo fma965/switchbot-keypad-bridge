@@ -235,6 +235,12 @@ void SwitchbotKeypadBridge::setup() {
 }
 
 void SwitchbotKeypadBridge::loop() {
+  if (this->keypad_paused_ && (int32_t) (millis() - this->keypad_pause_until_) >= 0 &&
+      millis() - this->keypad_dropped_at_ >= KEYPAD_PAUSE_MIN_QUIET_MS) {
+    this->pause_keypad(0);
+  }
+  this->advertising_watchdog_();
+
   // Observe finished wizard jobs from the main loop — this queues the pending
   // applies below even when the browser stopped polling mid-job.
   if (this->pairing_ui_.is_running()) {
@@ -266,10 +272,23 @@ void SwitchbotKeypadBridge::loop() {
     if (ev.type == QueuedEvent::CONNECT) {
       ESP_LOGI(TAG, "Keypad connected");
       this->session_.reset_transport();
+      if (this->keypad_paused_) {
+        ESP_LOGI(TAG, "Keypad paused for Home Assistant - dropping the connection");
+        this->keypad_dropped_at_ = millis();
+        this->drop_keypad_connections_();
+      } else {
+        this->awaiting_keypad_since_ = 0;
+        this->advertising_retries_ = 0;
+        this->advertising_refreshes_ = 0;
+      }
     } else if (ev.type == QueuedEvent::DISCONNECT) {
-      ESP_LOGI(TAG, "Keypad disconnected, restarting advertising");
       this->session_.reset_transport();
-      NimBLEDevice::startAdvertising();
+      if (this->keypad_paused_) {
+        ESP_LOGI(TAG, "Keypad disconnected (paused, not advertising)");
+      } else {
+        ESP_LOGI(TAG, "Keypad disconnected, restarting advertising");
+        this->start_advertising_("after disconnect");
+      }
     } else if (ev.type == QueuedEvent::RX) {
       this->on_rx_frame_(ev.frame);
     }
@@ -429,6 +448,88 @@ void SwitchbotKeypadBridge::rearm() {
   ESP_LOGI(TAG, "Reporting locked state on the next keypad poll (rearm)");
 }
 
+// (Re)start advertising for the keypad. Can fail while the radio is busy with a
+// central operation (connecting to the lock, a battery scan) - then the
+// watchdog in loop() retries instead of leaving the bridge silent.
+bool SwitchbotKeypadBridge::start_advertising_(const char *why) {
+  if (NimBLEDevice::getAdvertising()->isAdvertising()) return true;
+  if (NimBLEDevice::startAdvertising()) {
+    if (this->advertising_retries_ > 0)
+      ESP_LOGI(TAG, "Advertising running again (%s, after %u retries)", why, (unsigned) this->advertising_retries_);
+    this->advertising_retries_ = 0;
+    return true;
+  }
+  if (this->advertising_retries_++ == 0)
+    ESP_LOGW(TAG, "Could not start advertising (%s) - radio busy, retrying", why);
+  return false;
+}
+
+// While no keypad is connected and the bridge is not paused, advertising must
+// be running, otherwise the keypad can never connect again (issue #7: after a
+// short pause the restart failed once and the bridge stayed silent until a
+// reboot). After a pause, also restart advertising if the keypad has not come
+// back within KEYPAD_RECONNECT_REFRESH_MS.
+void SwitchbotKeypadBridge::advertising_watchdog_() {
+  const uint32_t now = millis();
+  if (now - this->advertising_check_at_ < 2000) return;
+  this->advertising_check_at_ = now;
+  if (this->server_ == nullptr || this->keypad_paused_ || this->pairing_ui_.is_running() ||
+      this->server_->getConnectedCount() > 0)
+    return;
+  if (!NimBLEDevice::getAdvertising()->isAdvertising()) {
+    this->start_advertising_("watchdog");
+    return;
+  }
+  if (this->awaiting_keypad_since_ != 0 && now - this->awaiting_keypad_since_ >= KEYPAD_RECONNECT_REFRESH_MS) {
+    if (this->advertising_refreshes_ >= KEYPAD_RECONNECT_MAX_REFRESHES) {
+      this->awaiting_keypad_since_ = 0;   // give up refreshing; advertising keeps running
+      return;
+    }
+    this->advertising_refreshes_++;
+    this->awaiting_keypad_since_ = now;
+    ESP_LOGI(TAG, "Keypad has not reconnected since the pause - restarting advertising (%u/%u)",
+             (unsigned) this->advertising_refreshes_, (unsigned) KEYPAD_RECONNECT_MAX_REFRESHES);
+    NimBLEDevice::stopAdvertising();
+    this->start_advertising_("refresh");
+  }
+}
+
+void SwitchbotKeypadBridge::drop_keypad_connections_() {
+  if (this->server_ == nullptr) return;
+  for (uint16_t handle : this->server_->getPeerDevices()) {
+    this->server_->disconnect(handle);
+  }
+}
+
+void SwitchbotKeypadBridge::pause_keypad(uint32_t seconds) {
+  if (seconds == 0) {
+    if (!this->keypad_paused_) return;
+    if (millis() - this->keypad_dropped_at_ < KEYPAD_PAUSE_MIN_QUIET_MS) {
+      // Resuming right after the drop: let the keypad settle first, loop() resumes.
+      this->keypad_pause_until_ = this->keypad_dropped_at_ + KEYPAD_PAUSE_MIN_QUIET_MS;
+      ESP_LOGD(TAG, "Keypad resume requested - waiting for the minimum quiet time");
+      return;
+    }
+    this->keypad_paused_ = false;
+    this->awaiting_keypad_since_ = millis() | 1;
+    this->advertising_refreshes_ = 0;
+    if (this->start_advertising_("pause ended"))
+      ESP_LOGI(TAG, "Keypad pause ended - advertising again");
+    else
+      ESP_LOGI(TAG, "Keypad pause ended - advertising will start as soon as the radio is free");
+    return;
+  }
+  if (seconds > 600) seconds = 600;
+  this->keypad_pause_until_ = millis() + seconds * 1000;
+  if (!this->keypad_paused_) {
+    this->keypad_paused_ = true;
+    this->keypad_dropped_at_ = millis();
+    NimBLEDevice::stopAdvertising();
+    this->drop_keypad_connections_();
+  }
+  ESP_LOGI(TAG, "Keypad paused for %u s - Home Assistant can connect to it directly", (unsigned) seconds);
+}
+
 void SwitchbotKeypadBridge::update_rearm_timer_() {
   if (this->keypad_state_.update(millis())) {
     ESP_LOGI(TAG, "Face/palm rearm timer expired; reporting locked state on the next keypad poll");
@@ -542,6 +643,7 @@ void SwitchbotKeypadBridge::on_rx_frame_(const std::string &frame) {
   switch (this->session_.process_frame(frame)) {
     case LockSession::Action::SEND_IV:
       this->notify_(this->session_.iv_response(), this->session_.iv_response_size());
+      this->maybe_prewarm_lock_();
       return;
     case LockSession::Action::COMMAND:
       this->handle_command_(this->session_.header(), this->session_.command());
@@ -689,6 +791,7 @@ bool SwitchbotKeypadBridge::relay_to_lock_async_(const FrameHeader &header,
       {this->session_.plaintext(),
        this->session_.plaintext() + this->session_.plaintext_size()},
       command};
+  ctx->cfg.fast_connection = true;
 
   BaseType_t rc = xTaskCreatePinnedToCore(
       [](void *raw) {
@@ -734,6 +837,53 @@ bool SwitchbotKeypadBridge::relay_to_lock_async_(const FrameHeader &header,
     return false;
   }
   return true;
+}
+
+void SwitchbotKeypadBridge::maybe_prewarm_lock_() {
+  if (!this->lock_prewarm_ || !this->lock_linked_ || this->linked_lock_info_.valid == 0) {
+    return;
+  }
+  // Never compete with the setup wizard or a relay that is already running,
+  // and do not pre-warm again right after the last one (a keypad that opens
+  // several sessions in a row must not keep the lock's radio busy).
+  constexpr uint32_t MIN_GAP_MS = 5000;
+  const uint32_t now = millis();
+  if (this->pairing_ui_.is_running() || this->lock_relay_busy_.load() ||
+      (this->lock_prewarm_last_ms_ != 0 && now - this->lock_prewarm_last_ms_ < MIN_GAP_MS)) {
+    return;
+  }
+  if (this->lock_prewarm_busy_.exchange(true)) {
+    return;
+  }
+  this->lock_prewarm_last_ms_ = now;
+  this->stop_battery_scan_();
+
+  struct PrewarmCtx {
+    SwitchbotKeypadBridge *self;
+    PhysicalLockClient::Config cfg;
+    uint32_t hold_ms;
+  };
+  auto *ctx = new PrewarmCtx{this, this->physical_lock_config_(this->linked_lock_info_.slot_id),
+                             this->lock_prewarm_hold_ms_};
+  ctx->cfg.fast_connection = true;
+
+  BaseType_t rc = xTaskCreatePinnedToCore(
+      [](void *raw) {
+        auto *c = static_cast<PrewarmCtx *>(raw);
+        std::string error;
+        if (!c->self->physical_lock_client_.prewarm(c->cfg, c->hold_ms, error)) {
+          ESP_LOGD(TAG, "Lock pre-warm failed: %s", error.c_str());
+        }
+        c->self->lock_prewarm_busy_.store(false);
+        delete c;
+        vTaskDelete(nullptr);
+      },
+      "lock-prewarm", 8192, ctx, tskIDLE_PRIORITY + 2, nullptr, 0);
+  if (rc != pdPASS) {
+    delete ctx;
+    this->lock_prewarm_busy_.store(false);
+    ESP_LOGW(TAG, "Could not start the lock pre-warm task");
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1048,6 +1198,7 @@ void SwitchbotKeypadBridge::stop_battery_scan_() {
 bool SwitchbotKeypadBridge::background_ble_busy_() const {
   return this->pairing_ui_.is_running() ||
          this->lock_relay_busy_.load(std::memory_order_relaxed) ||
+         this->lock_prewarm_busy_.load(std::memory_order_relaxed) ||
          (this->server_ != nullptr && this->server_->getConnectedCount() > 0);
 }
 
