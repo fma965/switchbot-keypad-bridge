@@ -320,6 +320,28 @@ including documentation and an external-lock automation example, followed by
 [#30 by dr-apple](https://github.com/pierluigizagaria/switchbot-keypad-bridge/pull/30).
 Both contributions informed this shared action and configurable timer.
 
+## ⏸️ Pausing the keypad link
+
+While the bridge holds the keypad connection, Home Assistant cannot connect to
+the keypad itself (to read settings, enroll or delete credentials).
+`pause_keypad(seconds)` drops the keypad connection and stops advertising, so
+the keypad does not reconnect; advertising resumes by itself after `seconds`
+(max 600), or right away with `0` (but never earlier than 5 s after the
+keypad was dropped, so it can settle). Unlocking with the keypad does not work
+while paused. If advertising cannot restart at once because the radio is busy
+(e.g. connecting to the lock), the bridge keeps retrying, and if the keypad has
+not reconnected 45 s after a pause, advertising is restarted (up to 3 times).
+
+```yaml
+api:
+  actions:
+    - action: keypad_pause
+      variables:
+        seconds: int
+      then:
+        - lambda: 'id(keypad_bridge).pause_keypad(seconds < 0 ? 0 : (uint32_t) seconds);'
+```
+
 ## 🔋 Battery sensors
 
 The keypad and linked physical lock broadcast their battery levels in BLE
@@ -348,6 +370,8 @@ switchbot_keypad_bridge:
 | `lock_battery_level` | sensor | no | Battery percentage of the linked physical lock, read from its BLE advertisement (Diagnostic category). |
 | `battery_scan_interval` | time | no | How often the bridge refreshes keypad and lock battery sensors with the shared advertisement scan. Default `15min`. |
 | `rearm_after` | time | no | Delay before rearming Keypad Vision's passive face/palm unlock after the latest accepted unlock. Default `20s`; `0s` disables the timer. Does not track actual door/lock state. |
+| `lock_prewarm` | bool | no | Experimental, default `false`. Open the connection and encrypted session to the linked lock as soon as the keypad starts a session, so the relay that follows skips connect, discovery and session setup. Costs one extra short BLE connection to the lock per keypad session. |
+| `lock_prewarm_hold` | time | no | How long a pre-warmed lock session is kept waiting for a command before it is dropped (2s-60s). Default `12s`. |
 | `reset_button` | button | no | Button that forgets the linked keypad and lock, rotates the session key and re-opens the setup wizard (no reboot). |
 | `on_lock` | automation | no | Triggered on every `lock` command. |
 | `on_unlock` | automation | no | Triggered on every `unlock` command — parameters `(std::string method, int index)`. |

@@ -20,6 +20,11 @@
 namespace esphome {
 namespace switchbot_keypad_bridge {
 
+struct LockNotifyWaiter {
+  SemaphoreHandle_t sem{nullptr};
+  std::string value;
+};
+
 namespace {
 
 const char *const TAG = "switchbot_keypad_bridge.lock";
@@ -27,12 +32,7 @@ const char *const TAG = "switchbot_keypad_bridge.lock";
 constexpr uint8_t PROTOCOL_MAGIC = 0x57;
 constexpr size_t WIRE_HEADER_LEN = 4;
 
-struct NotifyWaiter {
-  SemaphoreHandle_t sem{nullptr};
-  std::string value;
-};
-
-bool wait_notify(NotifyWaiter &waiter, uint32_t timeout_ms, std::string &out) {
+bool wait_notify(LockNotifyWaiter &waiter, uint32_t timeout_ms, std::string &out) {
   if (xSemaphoreTake(waiter.sem, pdMS_TO_TICKS(timeout_ms)) != pdTRUE) {
     return false;
   }
@@ -242,6 +242,160 @@ bool PhysicalLockClient::send_plaintext(const Config &config, const uint8_t *pla
   return true;
 }
 
+struct PhysicalLockClient::HeldSession {
+  NimBLEClient *client{nullptr};
+  NimBLERemoteCharacteristic *rx{nullptr};
+  NimBLERemoteCharacteristic *tx{nullptr};
+  LockNotifyWaiter waiter;  // heap-stable: the notify callback points at it
+  Session session;
+  std::string mac;
+  uint8_t key_id{0};
+  uint32_t created_ms{0};
+  uint32_t hold_ms{0};
+};
+
+PhysicalLockClient::PhysicalLockClient() { this->claim_sem_ = xSemaphoreCreateBinary(); }
+
+PhysicalLockClient::~PhysicalLockClient() {
+  std::lock_guard<std::recursive_mutex> lk(this->mutex_);
+  if (this->held_) {
+    this->teardown_(*this->held_);
+    this->held_.reset();
+  }
+  if (this->claim_sem_ != nullptr) {
+    vSemaphoreDelete(this->claim_sem_);
+  }
+}
+
+void PhysicalLockClient::teardown_(HeldSession &held) {
+  if (held.client != nullptr) {
+    if (held.client->isConnected()) {
+      if (held.tx != nullptr) held.tx->unsubscribe();
+      held.client->disconnect();
+    }
+    NimBLEDevice::deleteClient(held.client);
+    held.client = nullptr;
+  }
+  if (held.waiter.sem != nullptr) {
+    vSemaphoreDelete(held.waiter.sem);
+    held.waiter.sem = nullptr;
+  }
+}
+
+std::unique_ptr<PhysicalLockClient::HeldSession> PhysicalLockClient::take_held_(const Config &config) {
+  if (!this->held_) return nullptr;
+  std::unique_ptr<HeldSession> held = std::move(this->held_);
+  const uint32_t age = millis() - held->created_ms;
+  const bool usable = held->client != nullptr && held->client->isConnected() &&
+                      held->mac == config.mac && held->key_id == config.key_id &&
+                      age <= held->hold_ms;
+  if (!usable) {
+    ESP_LOGD(TAG, "Pre-warmed lock session not usable (age %u ms, connected=%d) - discarding",
+             (unsigned) age, held->client != nullptr && held->client->isConnected());
+    this->teardown_(*held);
+    return nullptr;
+  }
+  ESP_LOGD(TAG, "Using pre-warmed lock session (age %u ms)", (unsigned) age);
+  if (this->claim_sem_ != nullptr) xSemaphoreGive(this->claim_sem_);  // wake the pre-warm task
+  return held;
+}
+
+bool PhysicalLockClient::prewarm(const Config &config, uint32_t hold_ms, std::string &error_out) {
+  uint32_t token = 0;
+  {
+    std::lock_guard<std::recursive_mutex> lk(this->mutex_);
+    if (this->held_) {
+      this->teardown_(*this->held_);
+      this->held_.reset();
+    }
+    auto held = std::make_unique<HeldSession>();
+    held->mac = config.mac;
+    held->key_id = config.key_id;
+    held->hold_ms = hold_ms;
+    [[maybe_unused]] const uint32_t start_ms = millis();
+    if (!this->connect_(config, held->client, held->rx, held->tx, error_out, nullptr)) {
+      return false;
+    }
+    held->waiter.sem = xSemaphoreCreateBinary();
+    if (held->waiter.sem == nullptr) {
+      this->teardown_(*held);
+      error_out = "Could not allocate lock notification semaphore.";
+      return false;
+    }
+    LockNotifyWaiter *waiter = &held->waiter;
+    if (!held->tx->subscribe(true, [waiter](NimBLERemoteCharacteristic *, uint8_t *data,
+                                           size_t length, bool /*is_notify*/) {
+          waiter->value.assign(reinterpret_cast<const char *>(data), length);
+          xSemaphoreGive(waiter->sem);
+        })) {
+      this->teardown_(*held);
+      error_out = "Could not subscribe to lock notifications.";
+      return false;
+    }
+    uint8_t iv_req[8] = {PROTOCOL_MAGIC, 0x00, 0x00, 0x00, 0x0F, 0x21, 0x03, config.key_id};
+    std::string notify;
+    if (!held->rx->writeValue(iv_req, sizeof(iv_req), /*response=*/true)) {
+      error_out = "Could not request a lock encryption session.";
+    } else if (!wait_notify(held->waiter, 3000, notify)) {
+      error_out = "Lock did not open an encryption session.";
+    } else if (this->parse_session_response_(notify, held->session, error_out)) {
+      held->created_ms = millis();
+      ESP_LOGD(TAG, "Lock session pre-warmed in %u ms", (unsigned) (held->created_ms - start_ms));
+      this->held_ = std::move(held);
+      token = ++this->held_token_;
+      // Drop a stale claim signal before waiting for a fresh one.
+      if (this->claim_sem_ != nullptr) xSemaphoreTake(this->claim_sem_, 0);
+    }
+    if (token == 0) {
+      this->teardown_(*held);
+      return false;
+    }
+  }
+
+  // Wait without holding the mutex, so a relay can take the session at once.
+  const bool claimed =
+      this->claim_sem_ != nullptr && xSemaphoreTake(this->claim_sem_, pdMS_TO_TICKS(hold_ms)) == pdTRUE;
+  if (!claimed) {
+    std::lock_guard<std::recursive_mutex> lk(this->mutex_);
+    if (this->held_ && this->held_token_ == token) {
+      ESP_LOGD(TAG, "Pre-warmed lock session expired unused after %u ms", (unsigned) hold_ms);
+      this->teardown_(*this->held_);
+      this->held_.reset();
+    }
+  }
+  return true;
+}
+
+bool PhysicalLockClient::run_commands_(const Config &config, Session &session,
+                                       NimBLERemoteCharacteristic *rx, LockNotifyWaiter &waiter,
+                                       const std::vector<std::vector<uint8_t>> &commands,
+                                       std::vector<std::vector<uint8_t>> &responses,
+                                       std::string &error_out, const ProgressCallback &progress,
+                                       const ResponseCallback &response_callback) {
+  std::string notify;
+  for (const auto &cmd : commands) {
+    if (progress) progress(Phase::COMMAND);
+    if (!this->send_encrypted_(config, session, rx, cmd.data(), cmd.size(), error_out)) {
+      return false;
+    }
+    if (!wait_notify(waiter, 2500, notify)) {
+      error_out = "Lock did not answer the forwarded command.";
+      return false;
+    }
+    std::vector<uint8_t> response;
+    if (!this->decrypt_notify_(config, session, notify, response, error_out)) {
+      return false;
+    }
+    if (response_callback) {
+      response_callback(response);
+    }
+    responses.push_back(std::move(response));
+    // AES-GCM: every command needs a fresh IV (as pySwitchbot does).
+    if (session.mode == CryptoMode::GCM) increment_gcm_iv(session.gcm_iv);
+  }
+  return true;
+}
+
 bool PhysicalLockClient::send_plaintext_sequence(
     const Config &config,
     const std::vector<std::vector<uint8_t>> &commands,
@@ -261,6 +415,22 @@ bool PhysicalLockClient::send_plaintext_sequence(
     }
   }
 
+  // One exchange with the lock at a time. If a pre-warm is still connecting,
+  // this waits for it and then takes its session.
+  std::lock_guard<std::recursive_mutex> lk(this->mutex_);
+
+  if (std::unique_ptr<HeldSession> held = this->take_held_(config)) {
+    const bool ok = this->run_commands_(config, held->session, held->rx, held->waiter, commands,
+                                        responses, error_out, progress, response_callback);
+    this->teardown_(*held);
+    if (ok) return true;
+    if (!responses.empty()) return false;  // the lock already answered: do not repeat
+    // A held session can go stale (the lock dropped it). Lock and unlock
+    // target a state, so repeating on a fresh connection is safe.
+    ESP_LOGW(TAG, "Pre-warmed session failed (%s) - retrying on a fresh connection", error_out.c_str());
+    responses.clear();
+  }
+
   NimBLEClient *client = nullptr;
   NimBLERemoteCharacteristic *rx = nullptr;
   NimBLERemoteCharacteristic *tx = nullptr;
@@ -268,7 +438,7 @@ bool PhysicalLockClient::send_plaintext_sequence(
     return false;
   }
 
-  NotifyWaiter waiter;
+  LockNotifyWaiter waiter;
   waiter.sem = xSemaphoreCreateBinary();
   if (waiter.sem == nullptr) {
     client->disconnect();
@@ -300,31 +470,8 @@ bool PhysicalLockClient::send_plaintext_sequence(
   } else if (!wait_notify(waiter, 3000, notify)) {
     error_out = "Lock did not open an encryption session.";
   } else if (this->parse_session_response_(notify, session, error_out)) {
-    ok = true;
-    for (const auto &cmd : commands) {
-      if (progress) progress(Phase::COMMAND);
-      if (!this->send_encrypted_(config, session, rx, cmd.data(), cmd.size(), error_out)) {
-        ok = false;
-        break;
-      }
-      if (!wait_notify(waiter, 2500, notify)) {
-        error_out = "Lock did not answer the forwarded command.";
-        ok = false;
-        break;
-      } else {
-        std::vector<uint8_t> response;
-        ok = this->decrypt_notify_(config, session, notify, response, error_out);
-        if (!ok) {
-          break;
-        }
-        if (response_callback) {
-          response_callback(response);
-        }
-        responses.push_back(std::move(response));
-        // AES-GCM: every command needs a fresh IV (as pySwitchbot does).
-        if (session.mode == CryptoMode::GCM) increment_gcm_iv(session.gcm_iv);
-      }
-    }
+    ok = this->run_commands_(config, session, rx, waiter, commands, responses, error_out, progress,
+                             response_callback);
   }
 
   tx->unsubscribe();
@@ -344,6 +491,12 @@ bool PhysicalLockClient::provision_and_verify_shared_key(
     const CommandProgressCallback &provision_command_progress,
     const ProgressCallback &verify_progress) {
   provision_responses.clear();
+  // Linking must not compete with a pre-warmed connection to the same lock.
+  std::lock_guard<std::recursive_mutex> lk(this->mutex_);
+  if (this->held_) {
+    this->teardown_(*this->held_);
+    this->held_.reset();
+  }
   if (provision_commands.empty()) {
     error_out = "Empty lock provisioning command sequence.";
     return false;
@@ -370,7 +523,7 @@ bool PhysicalLockClient::provision_and_verify_shared_key(
     return false;
   }
 
-  NotifyWaiter waiter;
+  LockNotifyWaiter waiter;
   waiter.sem = xSemaphoreCreateBinary();
   if (waiter.sem == nullptr) {
     client->disconnect();
@@ -501,7 +654,7 @@ bool PhysicalLockClient::connect_(const Config &config, NimBLEClient *&client,
 
     if (progress) progress(Phase::CONNECT);
     SwitchbotGattConnection conn;
-    const uint32_t connect_start_ms = millis();
+    [[maybe_unused]] const uint32_t connect_start_ms = millis();
     if (!connect_switchbot_service(target, 5000, "physical lock", conn, error_out,
                                    config.fast_connection)) {
       if (attempt == 0) {

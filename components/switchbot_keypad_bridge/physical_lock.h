@@ -2,10 +2,15 @@
 
 #include "nimble_compat.h"
 
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -27,6 +32,9 @@ enum class PhysicalLockModel : uint8_t {
 const char *physical_lock_model_str(PhysicalLockModel model);
 PhysicalLockModel physical_lock_model_from_api_type(const std::string &device_type);
 bool is_supported_physical_lock_type(const std::string &device_type);
+
+// Notification mailbox of one lock connection (defined in physical_lock.cpp).
+struct LockNotifyWaiter;
 
 class PhysicalLockClient {
  public:
@@ -53,6 +61,21 @@ class PhysicalLockClient {
   using ProgressCallback = std::function<void(Phase)>;
   using CommandProgressCallback = std::function<void(size_t command_index)>;
   using ResponseCallback = std::function<void(const std::vector<uint8_t> &response)>;
+
+  PhysicalLockClient();
+  ~PhysicalLockClient();
+  PhysicalLockClient(const PhysicalLockClient &) = delete;
+  PhysicalLockClient &operator=(const PhysicalLockClient &) = delete;
+
+  // Pre-warm: connect to the lock, subscribe and open one encrypted session
+  // now, then hold it for up to `hold_ms`. The next send_plaintext() /
+  // send_plaintext_sequence() with the same lock and key slot takes over the
+  // held session instead of paying for connect + discovery + session setup.
+  // The session is single-use: it is torn down after that one exchange, or
+  // when `hold_ms` runs out unused. Blocks for up to hold_ms, so call it from
+  // a task, never from loop(). Returns true when a session was opened (used
+  // or not), false when it could not be opened.
+  bool prewarm(const Config &config, uint32_t hold_ms, std::string &error_out);
 
   // Verify that the configured key/slot can open an encrypted BLE session and
   // return a plausible lock-info payload.
@@ -99,6 +122,23 @@ class PhysicalLockClient {
     std::array<uint8_t, 12> gcm_iv{};
   };
 
+  struct HeldSession;
+
+  // Runs `commands` over an already open session (shared by the normal and
+  // the pre-warmed path). Returns false on any failure; `responses` holds the
+  // replies received so far.
+  bool run_commands_(const Config &config, Session &session,
+                     NimBLERemoteCharacteristic *rx, LockNotifyWaiter &waiter,
+                     const std::vector<std::vector<uint8_t>> &commands,
+                     std::vector<std::vector<uint8_t>> &responses,
+                     std::string &error_out, const ProgressCallback &progress,
+                     const ResponseCallback &response_callback);
+  // Caller holds mutex_. Returns the held session if it matches `config`,
+  // is still connected and is not older than its hold time; otherwise tears
+  // it down and returns nullptr.
+  std::unique_ptr<HeldSession> take_held_(const Config &config);
+  void teardown_(HeldSession &held);
+
   bool connect_(const Config &config, NimBLEClient *&client,
                 NimBLERemoteCharacteristic *&rx,
                 NimBLERemoteCharacteristic *&tx,
@@ -119,6 +159,13 @@ class PhysicalLockClient {
   // through it fails (the next attempt re-scans).
   NimBLEAddress cached_addr_{};
   std::string   cached_mac_;
+
+  // Serialises every exchange with the lock, so a relay that arrives while a
+  // pre-warm is still connecting waits for it instead of racing it.
+  std::recursive_mutex mutex_;
+  std::unique_ptr<HeldSession> held_;
+  uint32_t held_token_{0};
+  SemaphoreHandle_t claim_sem_{nullptr};
 };
 
 }  // namespace switchbot_keypad_bridge
